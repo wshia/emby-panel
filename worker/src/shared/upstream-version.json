@@ -1,8 +1,8 @@
 {
   "upstream_repo": "great99mm/embyproxcent",
-  "upstream_sha": "dd3970d9feb4a75b343f4cb2090a20225ae85024",
-  "upstream_short_sha": "dd3970d",
-  "upstream_message": "fix: 移除 example.com 默认占位邮箱、重跑自动清理坏邮箱并拦截 TXT 获取失败",
-  "upstream_date": "2026-12-04T09:13:50+08:00",
-  "synced_at": "2026-12-04T01:30:32Z"
+  "upstream_sha": "34d63a6817f45cb9222081f4a2c984220ff5fa32",
+  "upstream_short_sha": "34d63a6",
+  "upstream_message": "feat: 面板品牌更名为 Emby Proxy Center，并支持按源站限定可用推流机范围",
+  "upstream_date": "2026-12-04T09:32:42+08:00",
+  "synced_at": "2026-12-04T02:20:28Z"
 }

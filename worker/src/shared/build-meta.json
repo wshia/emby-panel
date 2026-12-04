@@ -1,4 +1,4 @@
 {
-  "deploy_panel_repo": "",
-  "deploy_gateway_repo": ""
+  "deploy_panel_repo": "wshia/emby-panel",
+  "deploy_gateway_repo": "wshia/emby-gateway"
 }
