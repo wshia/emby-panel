@@ -72,6 +72,7 @@ export const nodeSchema = z.object({
   region_tag: z.string().max(100).default(''),
   enabled: flag.default(true),
   monthly_quota_bytes: count.default(0),
+  daily_quota_bytes: count.default(0),
   quota_reset_day: positive.max(31).default(1),
   billing_mode: z.enum(['egress', 'ingress', 'both', 'bidirectional', 'max']).default('egress'),
   weight: positive.max(10000).default(1),
@@ -102,6 +103,10 @@ export const ruleSchema = z.object({
   strategy: z.enum(['priority', 'weighted', 'remaining_quota', 'lowest_rtt']).default('priority'),
   enabled: flag.default(true),
 });
+const repoSlug = z
+  .string()
+  .trim()
+  .regex(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?$/, '仓库格式应为 owner/repo');
 export const settingsSchema = z.object({
   worker_daily_req_limit: count.default(80000),
   worker_monthly_bytes_limit: count.default(0),
@@ -111,7 +116,8 @@ export const settingsSchema = z.object({
   ip_blacklist: networks.default([]),
   blocked_countries: list.default([]),
   blocked_user_agents: list.default(['aria2', 'wget', 'curl', 'IDM']),
-  default_cache_ttl_sec: count.default(0),
+  // 默认 1 天（86400 秒），仅写入 Cloudflare 边缘缓存，不占用自建推流机磁盘
+  default_cache_ttl_sec: count.default(86400),
   cf_graphql_enabled: flag.default(true),
   cf_zone_id: z.string().default(''),
   token_ttl_sec: positive.max(86400).default(14400),
@@ -123,6 +129,10 @@ export const settingsSchema = z.object({
     .string()
     .regex(/^([a-fA-F0-9]{32})?$/)
     .default(''),
+  upstream_repo: repoSlug.default('great99mm/embyproxcent'),
+  deploy_panel_repo: repoSlug.default(''),
+  deploy_gateway_repo: repoSlug.default(''),
+  github_sync_token: z.string().max(1024).default(''),
 });
 export type Settings = z.infer<typeof settingsSchema>;
 export type Site = z.infer<typeof siteSchema> & {id: string; cache_version: number};
@@ -133,6 +143,8 @@ export type Node = z.infer<typeof nodeSchema> & {
   last_heartbeat_at: number;
   last_rtt_ms: number | null;
   used_bytes_cycle: number;
+  used_bytes_today: number;
+  day_start: number;
 };
 export type Rule = z.infer<typeof ruleSchema> & {id: string};
 export type Table = 'sites' | 'nodes' | 'routing_rules';

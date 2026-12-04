@@ -54,7 +54,8 @@ it('站点、节点、规则 CRUD、真实模拟与备份恢复', async () => {
   const {item: site} = await h.site(),
     {item: n, raw_secret, config_toml, install_cmd} = await h.node();
   expect(config_toml).toContain(raw_secret);
-  expect(install_cmd).toContain('service install');
+  expect(install_cmd).toContain('install.sh');
+  expect(install_cmd).toContain('--config-b64');
   expect(n).not.toHaveProperty('secret_enc');
   expect((await h.api('sites', 'POST', {...site, name: '重复'})).status).toBe(409);
   expect((await h.api('sites', 'POST', {...site, host: 'a.b.example.com'})).status).toBe(400);
@@ -242,4 +243,185 @@ it('推流机地址缺失协议头返回明确 400 而非 500，合法 HTTPS 地
   });
   expect(ok.item.endpoint_url).toBe('https://testt.covh.eu.org');
   expect(ok.raw_secret).toBeTruthy();
+  expect(ok.install_cmd).toContain(
+    'https://raw.githubusercontent.com/great99mm/embyproxcent/main/install.sh',
+  );
+  expect(ok.install_cmd).toContain('--config-b64');
+  const cfg = await h.data('settings');
+  expect(cfg.settings.worker_monthly_bytes_limit).toBe(0);
+  expect(cfg.settings.default_cache_ttl_sec).toBe(86400);
+});
+it('在线检查更新与触发 GitHub Actions 同步升级', async () => {
+  const h = setup();
+  await h.login();
+  await h.data('settings', 'PUT', {
+    upstream_repo: 'great99mm/embyproxcent',
+    deploy_panel_repo: 'great99mm/emby-panel',
+    deploy_gateway_repo: 'great99mm/emby-gateway',
+    github_sync_token: 'ghp_test_sync_token',
+  });
+  const saved = await h.data('settings');
+  expect(saved.settings.github_sync_token).toBe('');
+  expect(saved.settings.github_sync_token_configured).toBe(true);
+
+  const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const url = String(input);
+    if (url.endsWith('/commits/main')) {
+      return Response.json({
+        sha: '1234567890abcdef1234567890abcdef12345678',
+        html_url: 'https://github.com/great99mm/embyproxcent/commit/1234567',
+        commit: {message: 'feat: 新版本更新\n细节', committer: {date: '2026-12-04T00:00:00Z'}},
+      });
+    }
+    if (url.includes('/runs?per_page=1')) {
+      return Response.json({workflow_runs: [{status: 'completed', conclusion: 'success'}]});
+    }
+    if (url.endsWith('/dispatches') && init?.method === 'POST') {
+      expect(new Headers(init.headers).get('Authorization')).toBe('Bearer ghp_test_sync_token');
+      return new Response(null, {status: 204});
+    }
+    return new Response(null, {status: 404});
+  });
+
+  try {
+    const status = await h.data('system/update-status');
+    expect(status.has_update).toBe(true);
+    expect(status.latest.short_sha).toBe('1234567');
+    expect(status.repos.token_configured).toBe(true);
+    expect(status.runs.panel.conclusion).toBe('success');
+
+    const upgraded = await h.data('system/upgrade', 'POST', {targets: ['panel', 'gateway']});
+    expect(upgraded.results).toHaveLength(2);
+    expect(upgraded.results.every((r: {dispatched: boolean}) => r.dispatched)).toBe(true);
+  } finally {
+    spy.mockRestore();
+  }
+});
+it('推流机日流量上限触发熔断并在次日巡检自动清零恢复', async () => {
+  const h = setup();
+  await h.login();
+  const {item: n, raw_secret} = await h.data('nodes', 'POST', {
+    name: '日限节点',
+    endpoint_url: 'https://daily.example.com:2083',
+    monthly_quota_bytes: 100000,
+    daily_quota_bytes: 1000,
+    cutoff_pct: 90,
+  });
+  const t = now();
+  const payload = JSON.stringify({
+    report_seq: 1,
+    uptime_sec: 10,
+    version: '0.2.0',
+    active_conns: 1,
+    delta_egress_bytes: 950,
+    delta_ingress_bytes: 0,
+    delta_requests: 1,
+    delta_errors_5xx: 0,
+    by_site: [],
+    active_sessions: [],
+  });
+  const nonce = '1122334455667788';
+  const sig = await sign(raw_secret, 'control-hmac:' + n.id, [t, nonce, await sha(payload)].join('\n'));
+  const hb = await panel.fetch(
+    new Request('https://panel.example.com/control/v1/heartbeat', {
+      method: 'POST',
+      body: payload,
+      headers: {
+        'X-EP-Node-Id': n.id,
+        'X-EP-Nonce': nonce,
+        'X-EP-Ts': String(t),
+        'X-EP-Sig': sig,
+      },
+    }),
+    h.env,
+  );
+  expect(await hb.json()).toMatchObject({status: 'exhausted', quota_exhausted: true});
+  const simDay1 = await h.data('routing-rules/simulate', 'POST', {country: 'CN'});
+  expect(simDay1.decision).toBe('worker_fallback');
+  expect(simDay1.candidates[0]).toMatchObject({eligible: false, reason: '日流量已耗尽'});
+
+  // 次日 UTC 零点后，巡检自动清零当日用量并恢复可用（月周期用量保留）
+  const nextDay = t - (t % 86400) + 86400 + 10;
+  h.sql.prepare('UPDATE nodes SET last_heartbeat_at=? WHERE id=?').run(nextDay - 10, n.id);
+  await maintain(h.env, nextDay);
+  const after = (await h.data('nodes')).items[0];
+  expect(after.used_bytes_today).toBe(0);
+  expect(after.used_bytes_cycle).toBe(950);
+  expect(after.status).toBe('online');
+});
+it('未配置 Token 时自动通过公开 Atom 源检查更新，避免 Workers 共享 IP 触发 403', async () => {
+  const h = setup();
+  await h.login();
+  const atomXml = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Grit::Commit/abcdef1234567890abcdef1234567890abcdef12</id>
+    <link type="text/html" rel="alternate" href="https://github.com/great99mm/embyproxcent/commit/abcdef1234567890abcdef1234567890abcdef12"/>
+    <title>
+      feat: Atom 免限流检测 &amp; 升级
+    </title>
+    <updated>2026-12-04T00:40:00Z</updated>
+  </entry>
+</feed>`;
+  const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    expect(String(input)).toBe('https://github.com/great99mm/embyproxcent/commits/main.atom');
+    return new Response(atomXml, {headers: {'Content-Type': 'application/atom+xml'}});
+  });
+  try {
+    const status = await h.data('system/update-status');
+    expect(status.check_error).toBeNull();
+    expect(status.has_update).toBe(true);
+    expect(status.latest).toMatchObject({
+      short_sha: 'abcdef1',
+      message: 'feat: Atom 免限流检测 & 升级',
+      committed_at: '2026-12-04T00:40:00Z',
+    });
+  } finally {
+    spy.mockRestore();
+  }
+});
+it('留空部署仓库时，通过 Token 自动发现面板与网关仓库并一键触发升级', async () => {
+  const h = setup();
+  await h.login();
+  await h.data('settings', 'PUT', {github_sync_token: 'ghp_auto_discover'});
+  const dispatched: string[] = [];
+  const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const url = String(input);
+    if (url.includes('/user/repos')) {
+      return Response.json([
+        {full_name: 'great99mm/embyproxcent', name: 'embyproxcent'},
+        {full_name: 'alice/my-emby-panel', name: 'my-emby-panel'},
+        {full_name: 'alice/my-emby-gateway', name: 'my-emby-gateway'},
+      ]);
+    }
+    if (url.endsWith('/commits/main')) {
+      return Response.json({sha: 'f'.repeat(40), commit: {message: 'ok'}});
+    }
+    if (url.includes('/runs?per_page=1')) {
+      return Response.json({workflow_runs: []});
+    }
+    if (url.endsWith('/dispatches') && init?.method === 'POST') {
+      dispatched.push(url);
+      return new Response(null, {status: 204});
+    }
+    return new Response(null, {status: 404});
+  });
+  try {
+    const st = await h.data('system/update-status');
+    expect(st.repos).toMatchObject({
+      panel_repo: 'alice/my-emby-panel',
+      gateway_repo: 'alice/my-emby-gateway',
+      panel_auto_detected: true,
+      gateway_auto_detected: true,
+    });
+    const up = await h.data('system/upgrade', 'POST', {});
+    expect(up.results).toHaveLength(2);
+    expect(up.results.every((r: {dispatched: boolean}) => r.dispatched)).toBe(true);
+    expect(dispatched).toEqual([
+      'https://api.github.com/repos/alice/my-emby-panel/actions/workflows/sync-upstream.yml/dispatches',
+      'https://api.github.com/repos/alice/my-emby-gateway/actions/workflows/sync-upstream.yml/dispatches',
+    ]);
+  } finally {
+    spy.mockRestore();
+  }
 });
